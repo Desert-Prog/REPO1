@@ -27,9 +27,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         data.pop(entry.entry_id, None)
         # Tear down the shared UDP protocol once the last device entry is gone
         # so a reload rebuilds the socket and rejoins the multicast group cleanly.
-        remaining = [k for k in data if k != "protocol"]
+        remaining = [k for k in data if k not in {"protocol", "_protocol_lock"}]
         if not remaining:
             protocol = data.pop("protocol", None)
             if protocol is not None:
                 protocol.close()
+            data.pop("_protocol_lock", None)
     return unload_ok
+
