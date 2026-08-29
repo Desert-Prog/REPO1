@@ -40,12 +40,14 @@ from .scenes import encode_scene, load_scene_catalog
 _LOGGER = logging.getLogger(__name__)
 
 _SCENE_CATALOG: dict[str, list[dict]] | None = None
-
-
-async def _get_scenes_for_model(hass: core.HomeAssistant, model: str) -> list[dict]:
+async def _get_scenes_for_model(
+    hass: core.HomeAssistant, model: str
+) -> list[dict]:
     global _SCENE_CATALOG
+
     if _SCENE_CATALOG is None:
         _SCENE_CATALOG = await hass.async_add_executor_job(load_scene_catalog)
+
     return _SCENE_CATALOG.get(model, [])
 
 
@@ -71,6 +73,7 @@ class GoveeProtocol(asyncio.DatagramProtocol):
     # -- lifecycle ---------------------------------------------------------
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:
         self._transport = transport
+        _LOGGER.debug("Govee UDP socket is ready on port %s", GOVEE_SCAN_RESP_PORT)
 
     def connection_lost(self, exc: Exception | None) -> None:
         # The shared socket died (interface flap, etc.). Without this handler
@@ -91,7 +94,6 @@ class GoveeProtocol(asyncio.DatagramProtocol):
                 await loop.create_datagram_endpoint(
                     lambda: self,
                     local_addr=("0.0.0.0", GOVEE_SCAN_RESP_PORT),
-                    reuse_port=True,
                 )
                 _LOGGER.info("Govee UDP socket reconnected")
                 return
@@ -114,8 +116,11 @@ class GoveeProtocol(asyncio.DatagramProtocol):
         if future and not future.done():
             try:
                 future.set_result(json.loads(data.decode()))
+                _LOGGER.debug("Govee %s: received a UDP reply from port %s", ip, addr[1])
             except (json.JSONDecodeError, asyncio.InvalidStateError):
-                pass
+                _LOGGER.debug("Govee %s: ignored an invalid UDP reply", ip)
+        else:
+            _LOGGER.debug("Govee %s: received an unmatched UDP reply from port %s", ip, addr[1])
 
     def error_received(self, exc: Exception) -> None:
         _LOGGER.debug("UDP error: %s", exc)
@@ -139,42 +144,61 @@ class GoveeProtocol(asyncio.DatagramProtocol):
         attempts: int = POLL_ATTEMPTS,
         try_timeout: float = POLL_TRY_TIMEOUT,
     ) -> dict | None:
-        """Send a request and await a reply, retransmitting on a lost datagram.
-
-        Returns the first reply received across `attempts` tries, or None if all
-        time out. Retransmission is what keeps a single dropped UDP reply on the
-        routed cross-subnet path from flipping the device to unavailable.
-        """
+        """Send a request and await a reply, retrying lost UDP datagrams."""
         if self._transport is None:
+            _LOGGER.debug("Govee %s: %s skipped; UDP socket is unavailable", ip, cmd)
             return None
+
         loop = asyncio.get_running_loop()
-        for _ in range(attempts):
+        for attempt in range(1, attempts + 1):
             future: asyncio.Future[dict] = loop.create_future()
             self._pending[ip] = future
             try:
+                _LOGGER.debug(
+                    "Govee %s: sending %s (attempt %s/%s)",
+                    ip,
+                    cmd,
+                    attempt,
+                    attempts,
+                )
                 self.send_command(ip, cmd, data)
-                return await asyncio.wait_for(future, timeout=try_timeout)
+                response = await asyncio.wait_for(future, timeout=try_timeout)
+                _LOGGER.debug("Govee %s: received reply to %s", ip, cmd)
+                return response
             except asyncio.TimeoutError:
-                continue
+                _LOGGER.debug(
+                    "Govee %s: %s timed out (attempt %s/%s)",
+                    ip,
+                    cmd,
+                    attempt,
+                    attempts,
+                )
             finally:
                 self._pending.pop(ip, None)
         return None
 
 
 async def _get_protocol(hass: core.HomeAssistant) -> GoveeProtocol:
-    """Get or create the shared GoveeProtocol instance."""
-    existing = hass.data.get(DOMAIN, {}).get("protocol")
-    if existing is not None:
-        return existing
+    """Get or create the one shared GoveeProtocol instance."""
+    data = hass.data.setdefault(DOMAIN, {})
 
-    loop = asyncio.get_running_loop()
-    _, protocol = await loop.create_datagram_endpoint(
-        lambda: GoveeProtocol(hass),
-        local_addr=("0.0.0.0", GOVEE_SCAN_RESP_PORT),
-        reuse_port=True,
-    )
-    hass.data.setdefault(DOMAIN, {})["protocol"] = protocol
-    return protocol
+    # Config entries can start concurrently after a Home Assistant restart.
+    # The lock ensures every light shares one UDP listener on port 4002.
+    lock = data.setdefault("_protocol_lock", asyncio.Lock())
+    async with lock:
+        existing = data.get("protocol")
+        if existing is not None:
+            _LOGGER.debug("Reusing the shared Govee UDP socket")
+            return existing
+
+        loop = asyncio.get_running_loop()
+        _, protocol = await loop.create_datagram_endpoint(
+            lambda: GoveeProtocol(hass),
+            local_addr=("0.0.0.0", GOVEE_SCAN_RESP_PORT),
+        )
+        data["protocol"] = protocol
+        _LOGGER.debug("Created the shared Govee UDP socket on port %s", GOVEE_SCAN_RESP_PORT)
+        return protocol
 
 
 async def async_setup_entry(
@@ -362,3 +386,4 @@ class GoveeLanLight(LightEntity):
                 color.get("b", 255),
             )
             self._attr_color_mode = ColorMode.RGB
+
